@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from chromadb.api.types import EmbeddingFunction
@@ -7,7 +8,7 @@ from chromadb.utils.embedding_functions import (
     DefaultEmbeddingFunction,
     OpenAIEmbeddingFunction,
 )
-from openai import OpenAI, RateLimitError
+from openai import AuthenticationError, OpenAI, RateLimitError
 
 from src.config import DEFAULT_EMBEDDING_MODEL, OPENROUTER_BASE_URL
 
@@ -31,6 +32,10 @@ def openrouter_embeddings_available(api_key: str, model: str) -> bool:
     try:
         client.embeddings.create(model=model, input="ping")
         return True
+    except AuthenticationError as exc:
+        raise RuntimeError(
+            "OpenRouter authentication failed (401). Check that OPENROUTER_API_KEY is valid."
+        ) from exc
     except RateLimitError:
         return False
     except Exception:
@@ -53,7 +58,7 @@ def build_embedding_function(
                 api_base=OPENROUTER_BASE_URL,
                 model_name=embedding_model,
                 default_headers={
-                    "HTTP-Referer": "http://localhost:8501",
+                    "HTTP-Referer": os.getenv("APP_URL", "http://localhost:3000"),
                     "X-Title": "Question Paper Agents",
                 },
             ),
@@ -68,7 +73,7 @@ def build_embedding_function(
                 api_base=OPENROUTER_BASE_URL,
                 model_name=embedding_model,
                 default_headers={
-                    "HTTP-Referer": "http://localhost:8501",
+                    "HTTP-Referer": os.getenv("APP_URL", "http://localhost:3000"),
                     "X-Title": "Question Paper Agents",
                 },
             ),

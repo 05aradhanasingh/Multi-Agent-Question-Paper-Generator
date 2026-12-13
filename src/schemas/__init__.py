@@ -1,10 +1,5 @@
 from src.schemas.input import PaperSpec, SectionSpec
-from src.schemas.output import (
-    PaperMetadata,
-    Question,
-    QuestionPaper,
-    ValidationReport,
-)
+from src.schemas.output import PaperMetadata, Question, QuestionPaper
 
 __all__ = [
     "PaperSpec",
@@ -12,5 +7,4 @@ __all__ = [
     "PaperMetadata",
     "Question",
     "QuestionPaper",
-    "ValidationReport",
 ]

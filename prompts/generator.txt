@@ -36,4 +36,4 @@ Return JSON with this shape:
     }
   ]
 }
-Do not include validation_report. Use type "MCQ" | "Short" | "Long".
+Use type "MCQ" | "Short" | "Long".

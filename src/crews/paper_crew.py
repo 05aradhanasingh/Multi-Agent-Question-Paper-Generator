@@ -1,25 +1,19 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from crewai import Crew, Process, Task
-from openai import RateLimitError
+from openai import AuthenticationError, RateLimitError
 
 from src.agents.curriculum_agent import build_curriculum_agent
 from src.agents.formatter_agent import FormattingAgent, PaperArtifacts
 from src.agents.generator_agent import build_generator_agent
-from src.agents.validator_agent import build_validator_agent
 from src.json_util import extract_json_object
 from src.rag.retriever import SyllabusRetriever
 from src.schemas.input import PaperSpec
-from src.schemas.output import Question, QuestionPaper, ValidationReport
-from src.validation.rules import DeterministicAudit, audit_paper
-
-MAX_REVISIONS = 2
-COVERAGE_THRESHOLD = 0.35
+from src.schemas.output import Question, QuestionPaper
 
 
 @dataclass
@@ -27,14 +21,18 @@ class GenerationResult:
     paper: QuestionPaper
     artifacts: PaperArtifacts
     syllabus_brief: str
-    attempts: int
     agent_log: list[str] = field(default_factory=list)
 
 
 QUOTA_MESSAGE = (
     "OpenRouter has no remaining credits for this request. "
     "Add credit at https://openrouter.ai/settings/credits "
-    "or use a funded OpenRouter key in .env / the sidebar."
+    "or use a funded OpenRouter key in the server .env file."
+)
+
+AUTH_MESSAGE = (
+    "OpenRouter authentication failed (401). "
+    "Check that OPENROUTER_API_KEY in the server .env file is a valid sk-or-v1-... key."
 )
 
 
@@ -50,10 +48,14 @@ def _task_output(result) -> str:
 def _kickoff(crew) -> str:
     try:
         return _task_output(crew.kickoff())
+    except AuthenticationError as exc:
+        raise RuntimeError(AUTH_MESSAGE) from exc
     except RateLimitError as exc:
         raise RuntimeError(QUOTA_MESSAGE) from exc
     except Exception as exc:
         text = str(exc).lower()
+        if "missing authentication header" in text or "error code: 401" in text:
+            raise RuntimeError(AUTH_MESSAGE) from exc
         if "insufficient_quota" in text or "credit_balance_exhausted" in text:
             raise RuntimeError(QUOTA_MESSAGE) from exc
         raise
@@ -196,22 +198,7 @@ def _paper_from_generator(payload: dict, spec: PaperSpec) -> QuestionPaper:
             ),
         },
         questions=questions,
-        validation_report=ValidationReport(
-            status="REVISED",
-            total_marks_verified=False,
-            syllabus_coverage_score=0.0,
-            auditor_notes="Pending audit.",
-        ),
     )
-
-
-def _public_paper_dump(paper: QuestionPaper) -> str:
-    data = paper.model_dump()
-    for question in data["questions"]:
-        question.pop("source_excerpt", None)
-        question.pop("retrieval_score", None)
-    data.pop("validation_report", None)
-    return json.dumps(data, indent=2)
 
 
 def _emit(on_progress: Callable[[str], None] | None, message: str, log: list[str]) -> None:
@@ -235,7 +222,6 @@ def run_paper_pipeline(
 
     curriculum = build_curriculum_agent(retriever, model, api_key, verbose)
     generator = build_generator_agent(model, api_key, verbose)
-    validator = build_validator_agent(model, api_key, verbose)
     formatter = FormattingAgent()
 
     _emit(
@@ -273,130 +259,30 @@ def run_paper_pipeline(
         f"{syllabus_brief}\n\n--- Retrieved chunks ---\n{programmatic_context}"
     )
 
-    revision_request = ""
-    paper: QuestionPaper | None = None
-    last_audit: DeterministicAudit | None = None
-    last_llm_notes = ""
-    attempts = 0
-
-    for attempt in range(1 + MAX_REVISIONS):
-        attempts = attempt + 1
-        revision_block = (
-            f"\n\nREVISION REQUEST FROM AUDITOR:\n{revision_request}"
-            if revision_request
-            else ""
-        )
-        generator_task = Task(
-            description=(
-                "Write the full question paper as a single JSON object.\n"
-                f"Paper spec:\n{spec.model_dump_json(indent=2)}\n\n"
-                f"Syllabus context (use only this):\n{combined_context}"
-                f"{revision_block}"
-            ),
-            expected_output="Valid JSON object matching the question paper schema, no extra commentary.",
-            agent=generator,
-        )
-        gen_crew = Crew(
-            agents=[generator],
-            tasks=[generator_task],
-            process=Process.sequential,
-            verbose=verbose,
-        )
-        if attempt == 0:
-            _emit(
-                on_progress,
-                "Question Generator Agent is drafting MCQ, short, and long questions from the syllabus.",
-                agent_log,
-            )
-        else:
-            _emit(
-                on_progress,
-                f"Question Generator Agent is revising the paper (attempt {attempts} of {1 + MAX_REVISIONS}).",
-                agent_log,
-            )
-        generated = _kickoff(gen_crew)
-        payload = extract_json_object(generated)
-        paper = _paper_from_generator(payload, spec)
-        _attach_coverage(paper, retriever)
-        last_audit = audit_paper(paper, spec)
-
-        validator_task = Task(
-            description=(
-                "Audit this question paper. Deterministic engine notes are included; "
-                "you still check MCQ uniqueness, distractor quality, redundancy, "
-                "math/formula accuracy, and syllabus backing.\n\n"
-                f"Deterministic issues:\n{json.dumps(last_audit.issues, indent=2)}\n\n"
-                f"Paper:\n{_public_paper_dump(paper)}\n\n"
-                f"Syllabus context:\n{combined_context[:8000]}"
-            ),
-            expected_output="JSON with keys passed, issues, revision_request, notes.",
-            agent=validator,
-        )
-        val_crew = Crew(
-            agents=[validator],
-            tasks=[validator_task],
-            process=Process.sequential,
-            verbose=verbose,
-        )
-        _emit(
-            on_progress,
-            "Validator & Auditor Agent is checking marks, MCQ keys, redundancy, and syllabus alignment.",
-            agent_log,
-        )
-        validator_raw = _kickoff(val_crew)
-        try:
-            validator_json = extract_json_object(validator_raw)
-        except ValueError:
-            validator_json = {
-                "passed": last_audit.ok,
-                "issues": last_audit.issues,
-                "revision_request": last_audit.revision_request,
-                "notes": validator_raw[:1000],
-            }
-        last_llm_notes = str(validator_json.get("notes") or "")
-        llm_passed = bool(validator_json.get("passed")) and last_audit.ok
-        llm_revision = str(validator_json.get("revision_request") or "").strip()
-        llm_issues = validator_json.get("issues") or []
-
-        if llm_passed:
-            _emit(
-                on_progress,
-                "Validator & Auditor Agent approved the paper.",
-                agent_log,
-            )
-            paper.validation_report = ValidationReport(
-                status="APPROVED",
-                total_marks_verified=last_audit.total_marks_verified,
-                syllabus_coverage_score=last_audit.coverage_score,
-                auditor_notes=last_llm_notes or "All checks passed.",
-            )
-            break
-        _emit(
-            on_progress,
-            "Validator & Auditor Agent requested revisions; sending feedback to the generator.",
-            agent_log,
-        )
-
-        revision_bits = [last_audit.revision_request]
-        if llm_revision:
-            revision_bits.append(llm_revision)
-        if llm_issues:
-            revision_bits.append("LLM auditor issues: " + "; ".join(map(str, llm_issues)))
-        revision_request = "\n".join(bit for bit in revision_bits if bit)
-        paper.validation_report = ValidationReport(
-            status="REVISED",
-            total_marks_verified=last_audit.total_marks_verified,
-            syllabus_coverage_score=last_audit.coverage_score,
-            auditor_notes=revision_request or last_llm_notes,
-        )
-
-    assert paper is not None
-    if last_audit is not None:
-        paper.validation_report.total_marks_verified = last_audit.total_marks_verified
-        paper.validation_report.syllabus_coverage_score = last_audit.coverage_score
-        if paper.validation_report.status != "APPROVED":
-            notes = [last_llm_notes, last_audit.revision_request]
-            paper.validation_report.auditor_notes = "\n".join(n for n in notes if n)
+    generator_task = Task(
+        description=(
+            "Write the full question paper as a single JSON object.\n"
+            f"Paper spec:\n{spec.model_dump_json(indent=2)}\n\n"
+            f"Syllabus context (use only this):\n{combined_context}"
+        ),
+        expected_output="Valid JSON object matching the question paper schema, no extra commentary.",
+        agent=generator,
+    )
+    gen_crew = Crew(
+        agents=[generator],
+        tasks=[generator_task],
+        process=Process.sequential,
+        verbose=verbose,
+    )
+    _emit(
+        on_progress,
+        "Question Generator Agent is drafting MCQ, short, and long questions from the syllabus.",
+        agent_log,
+    )
+    generated = _kickoff(gen_crew)
+    payload = extract_json_object(generated)
+    paper = _paper_from_generator(payload, spec)
+    _attach_coverage(paper, retriever)
 
     _emit(
         on_progress,
@@ -409,6 +295,5 @@ def run_paper_pipeline(
         paper=paper,
         artifacts=artifacts,
         syllabus_brief=syllabus_brief,
-        attempts=attempts,
         agent_log=agent_log,
     )

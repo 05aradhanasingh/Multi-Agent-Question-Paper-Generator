@@ -11,4 +11,10 @@ chroma/
 *.egg-info/
 dist/
 build/
-.streamlit/secrets.toml
+.env*.local
+.vercel
+web/node_modules/
+web/.next/
+web/out/
+web/.env*.local
+web/.vercel/

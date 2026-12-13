@@ -19,7 +19,7 @@ class FormattingAgent:
     """Deterministic layout agent: JSON -> printable text PDF and TXT."""
 
     role = "Formatting and Layout Agent"
-    goal = "Convert a validated question paper into exam-style PDF and plain text."
+    goal = "Convert a question paper into exam-style PDF and plain text."
 
     def render(self, paper: QuestionPaper) -> PaperArtifacts:
         return PaperArtifacts(
